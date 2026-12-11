@@ -44,7 +44,7 @@ ROLE=Analysis
 process_args () {
     errorcode=0
     while getopts "hfcbkqp-:" opt; do
-        if [ "$opt" = "-" ]; then
+        if [[ "$opt" = "-" ]]; then
             opt=$OPTARG
         fi
         case $opt in
@@ -110,44 +110,98 @@ do_kinit ()
 
 
 ###################################################################################
+# Print the "exp" claim (epoch seconds) of a JWT bearer token, or nothing.
+# Decodes the payload directly, so it does not depend on htdecodetoken being
+# installed. The signature is not checked; this is only for reporting expiry.
+###################################################################################
+
+token_expiry ()
+{
+    local payload
+    payload=$(tr -d '[:space:]' < "$1" | cut -d. -f2 | tr '_-' '/+')
+    while (( ${#payload} % 4 )); do
+        payload+="="
+    done
+    echo "$payload" | base64 -d 2>/dev/null | jq -r '.exp // empty' 2>/dev/null
+}
+
+
+
+###################################################################################
 # Main body for this script
 ###################################################################################
 
 main () {
 
+    # Check for existence of managed proxy
+    proxy="/opt/$USER/$USER.$ROLE.proxy"
+    if [[ -f $proxy ]]; then
+        if [[ $X509_USER_PROXY == $proxy ]]; then
+            echo "Using $USER managed proxy at $proxy."
+            exit 0
+        else
+            echo "Managed proxy for $USER found at $proxy, but not in use!"
+            exit 1
+        fi
+    elif [[ ! -z $X509_USER_PROXY ]]; then
+        echo "Error: X509_USER_PROXY is set, but should not be!"
+        exit 1
+    fi
+
     # Check token location
     default_token=/tmp/bt_token_dune_${ROLE}_$(id -u)
-    if [[ ! -z $BEARER_TOKEN_FILE ]]; then
-        if [[ $BEARER_TOKEN_FILE != $default_token ]]; then
+    if [[ -z $BEARER_TOKEN_FILE ]]; then
+        export BEARER_TOKEN_FILE=$default_token
+        echo "BEARER_TOKEN_FILE environment variable is not set, so using its default location: $BEARER_TOKEN_FILE"
+    else
+        if [[ $BEARER_TOKEN_FILE == "/srv/"* ]]; then
+            echo "Using bearer token provided by condor at $BEARER_TOKEN_FILE"
+            grid_token=1
+        elif [[ $BEARER_TOKEN_FILE != $default_token ]]; then
             echo "##########"
             echo "WARNING:"
-            echo "The BEARER_TOKEN_FILE environment variable is set to a non-standard location: $BEARER_TOKEN_FILE."
+            echo "BEARER_TOKEN_FILE environment variable is set to a non-standard location: $BEARER_TOKEN_FILE."
             echo "If authentication is not working, try reverting to the default value:"
             echo "export BEARER_TOKEN_FILE=$default_token"
             echo "##########"
             echo ""
-        fi
-    else
-        export BEARER_TOKEN_FILE=$default_token
-    fi
-
-
-    # If the -f/--force option is given, remove existing token
-    if [[ -f $BEARER_TOKEN_FILE ]]; then
-        if [[ -z $FORCE ]]; then
-            echo "Existing token found at BEARER_TOKEN_FILE=$BEARER_TOKEN_FILE"
         else
-            echo "Forcing regeneration of token by removing existing one from BEARER_TOKEN_FILE=$BEARER_TOKEN_FILE"
-            echo "rm $BEARER_TOKEN_FILE"
-            rm $BEARER_TOKEN_FILE
+            echo "BEARER_TOKEN_FILE environment variable is set to its default location: $BEARER_TOKEN_FILE"
         fi
-    else
-        echo "Generating a token at BEARER_TOKEN_FILE=$BEARER_TOKEN_FILE"
     fi
 
-    # get a new token if there is no existing one
-    if [[ ! -f $BEARER_TOKEN_FILE ]]; then
-        htgettoken -a htvaultprod.fnal.gov -i nova
+    # Print information on existence and validity of token
+    if [[ -f $BEARER_TOKEN_FILE ]]; then
+        token_exp_epoch=$(token_expiry "$BEARER_TOKEN_FILE")
+        if [[ ! $token_exp_epoch =~ ^[0-9]+$ ]]; then
+            echo "Token found in $BEARER_TOKEN_FILE but its expiry time could not be read"
+        else
+            token_exp_hr=$(date -d "@$token_exp_epoch")
+            if (( token_exp_epoch > $(date +%s) )); then
+                valid_token=true
+                echo "Token found and is valid (expires $token_exp_hr)"
+            else
+                echo "Token found but is no longer valid (expired $token_exp_hr)"
+            fi
+        fi
+    else
+        echo "No bearer token found in $BEARER_TOKEN_FILE"
+    fi
+
+    # If the -c/--check option is given, return before doing anything.
+    # Exit status says whether the token is valid, so callers can test it.
+    if [[ ! -z $CHECK ]]; then
+        [[ ! -z $valid_token ]] && exit 0
+        exit 1
+    fi
+
+    # don't run htgettoken if we're on the grid
+    if [[ ! -z $grid_token ]]; then
+        exit
+    fi
+
+    if [[ ! -z $FORCE ]] || [[ -z $valid_token ]]; then
+        htgettoken -a htvaultprod.fnal.gov -i dune
     fi
 
     # Check Kerberos Ticket
@@ -161,40 +215,6 @@ main () {
 
 
 ###################################################################################
-# Special check mode
-###################################################################################
-
-check () {
-
-    # Check token location
-    default_token=/tmp/bt_token_dune_${ROLE}_$(id -u)
-    if [[ ! -z $BEARER_TOKEN_FILE ]]; then
-        echo "BEARER_TOKEN_FILE is set to a non-standard location: $BEARER_TOKEN_FILE"
-    else
-        export BEARER_TOKEN_FILE=$default_token
-        echo "BEARER_TOKEN_FILE is set to the standard location: $BEARER_TOKEN_FILE"
-    fi
-    if [[ ! -f $BEARER_TOKEN_FILE ]]; then
-        echo "No token found."
-        exit 1
-    else
-        echo "Existing token found."
-    fi
-
-    # Check Kerberos Ticket
-    if [[ ! -z $KERBEROS ]]; then
-        if ! klist -5 -s && ! klist -s; then
-            echo "No valid kerberos ticket."
-            exit 1
-        fi
-    fi
-
-}
-
-
-
-
-###################################################################################
 # Process the arguments
 ###################################################################################
 
@@ -205,11 +225,8 @@ process_args $*
 # Run the script
 ###################################################################################
 
-if [[ ! -z $CHECK ]]; then
-    check
-elif [[ -z $QUIET ]]; then
+if [[ -z $QUIET ]]; then
     main
 else
     main > /dev/null
 fi
-
