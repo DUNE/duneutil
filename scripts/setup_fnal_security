@@ -8,20 +8,20 @@
 
 usage () {
     echo "" >&2
-    echo "Setup the tickets, certificates, and proxies required to use FNAL computing" >&2
+    echo "Setup the tickets and tokens required to use FNAL computing" >&2
     echo "">&2
     echo "usage: setup_fnal_security [options]" >&2
     echo "options:" >&2
     echo "     -h/--help:       Prints this usage message.                    " >&2
-    echo "     -f/--force:      Force a new proxy to be generated." >&2
-    echo "     -c/--check:      Just check the proxy, don't get a new one." >&2
+    echo "     -f/--force:      Force a new token to be generated." >&2
+    echo "     -c/--check:      Just check the token, don't get a new one." >&2
     echo "     -b/--batch:      Do not ask for user input." >&2
     echo "     -k/--kerberos:   Also check kerberos ticket." >&2
     echo "     -q/--quiet:      Suppress regular output, errors still shown" >&2
     echo "     -p/--production: Get a Production role proxy instead" >&2
     echo "                      shown. Can only be used in batch mode." >&2
     echo "                                                                 " >&2
-    exit 1 
+    exit 1
 }
 
 
@@ -44,7 +44,7 @@ ROLE=Analysis
 process_args () {
     errorcode=0
     while getopts "hfcbkqp-:" opt; do
-        if [ "$opt" = "-" ]; then
+        if [[ "$opt" = "-" ]]; then
             opt=$OPTARG
         fi
         case $opt in
@@ -108,26 +108,23 @@ do_kinit ()
 }
 
 
+
 ###################################################################################
-# Get a certificate
+# Print the "exp" claim (epoch seconds) of a JWT bearer token, or nothing.
+# Decodes the payload directly, so it does not depend on htdecodetoken being
+# installed. The signature is not checked; this is only for reporting expiry.
 ###################################################################################
 
-do_getcert ()
+token_expiry ()
 {
-    # Check the CI certificate
-    RETRY=0
-    #while ! cigetcert -ns fifebatch.fnal.gov; do
-    while ! kx509; do
-        let RETRY=RETRY+1
-        if [ $RETRY -gt 3 ]; then
-            echo "Failed 3 times. Aborting."
-            exit 1
-        fi
-        
-        echo "Failed to get a certificate."
-        do_kinit
+    local payload
+    payload=$(tr -d '[:space:]' < "$1" | cut -d. -f2 | tr '_-' '/+')
+    while (( ${#payload} % 4 )); do
+        payload+="="
     done
+    echo "$payload" | base64 -d 2>/dev/null | jq -r '.exp // empty' 2>/dev/null
 }
+
 
 
 ###################################################################################
@@ -135,100 +132,86 @@ do_getcert ()
 ###################################################################################
 
 main () {
-        
-    # Check the proxy location
-    default_proxy=/tmp/x509up_u$(id -u)
-    if [[ ! -z $X509_USER_PROXY ]]; then
-        if [[ $X509_USER_PROXY != $default_proxy ]]; then
+
+    # Check for existence of managed proxy
+    proxy="/opt/$USER/$USER.$ROLE.proxy"
+    if [[ -f $proxy ]]; then
+        if [[ $X509_USER_PROXY == $proxy ]]; then
+            echo "Using $USER managed proxy at $proxy."
+            exit 0
+        else
+            echo "Managed proxy for $USER found at $proxy, but not in use!"
+            exit 1
+        fi
+    elif [[ ! -z $X509_USER_PROXY ]]; then
+        echo "Error: X509_USER_PROXY is set, but should not be!"
+        exit 1
+    fi
+
+    # Check token location
+    default_token=/tmp/bt_token_dune_${ROLE}_$(id -u)
+    if [[ -z $BEARER_TOKEN_FILE ]]; then
+        export BEARER_TOKEN_FILE=$default_token
+        echo "BEARER_TOKEN_FILE environment variable is not set, so using its default location: $BEARER_TOKEN_FILE"
+    else
+        if [[ $BEARER_TOKEN_FILE == "/srv/"* ]]; then
+            echo "Using bearer token provided by condor at $BEARER_TOKEN_FILE"
+            grid_token=1
+        elif [[ $BEARER_TOKEN_FILE != $default_token ]]; then
             echo "##########"
             echo "WARNING:"
-            echo "Warning: The X509_USER_PROXY environment variable is set to a non-standard location: $X509_USER_PROXY."
+            echo "BEARER_TOKEN_FILE environment variable is set to a non-standard location: $BEARER_TOKEN_FILE."
             echo "If authentication is not working, try reverting to the default value:"
-            echo "export X509_USER_PROXY=$default_proxy"
+            echo "export BEARER_TOKEN_FILE=$default_token"
             echo "##########"
             echo ""
+        else
+            echo "BEARER_TOKEN_FILE environment variable is set to its default location: $BEARER_TOKEN_FILE"
         fi
     fi
 
-    # If the -f/--force option is given force a new proxy to be made
-    if [[ ! -z $FORCE ]]; then
-        echo "Forcing regeneration of proxy by removing existing one from X509_USER_PROXY=$X509_USER_PROXY"
-        if [[ -z $X509_USER_PROXY ]]; then
-            echo "X509_USER_PROXY is not set, so remove from default location $default_proxy"
-            X509_USER_PROXY=$default_proxy
+    # Print information on existence and validity of token
+    if [[ -f $BEARER_TOKEN_FILE ]]; then
+        token_exp_epoch=$(token_expiry "$BEARER_TOKEN_FILE")
+        if [[ ! $token_exp_epoch =~ ^[0-9]+$ ]]; then
+            echo "Token found in $BEARER_TOKEN_FILE but its expiry time could not be read"
+        else
+            token_exp_hr=$(date -d "@$token_exp_epoch")
+            if (( token_exp_epoch > $(date +%s) )); then
+                valid_token=true
+                echo "Token found and is valid (expires $token_exp_hr)"
+            else
+                echo "Token found but is no longer valid (expired $token_exp_hr)"
+            fi
         fi
-        echo "rm $X509_USER_PROXY"
-        rm $X509_USER_PROXY
+    else
+        echo "No bearer token found in $BEARER_TOKEN_FILE"
     fi
-    
-    
+
+    # If the -c/--check option is given, return before doing anything.
+    # Exit status says whether the token is valid, so callers can test it.
+    if [[ ! -z $CHECK ]]; then
+        [[ ! -z $valid_token ]] && exit 0
+        exit 1
+    fi
+
+    # don't run htgettoken if we're on the grid
+    if [[ ! -z $grid_token ]]; then
+        exit
+    fi
+
+    if [[ ! -z $FORCE ]] || [[ -z $valid_token ]]; then
+        htgettoken -a htvaultprod.fnal.gov -i dune
+    fi
+
     # Check Kerberos Ticket
     if [[ ! -z $KERBEROS ]]; then
         if ! klist -5 -s && ! klist -s; then
             do_kinit
         fi
     fi
-    
-    do_getcert
-    
-    # Check the VOMS proxy
-    if [ -z "`voms-proxy-info -all|grep "^attribute.*$ROLE"`" ]; then
-        if [ -z "`voms-proxy-info -all|grep "^attribute"`" ]; then
-            echo "No valid VOMS proxy found, getting one"
-        else
-            echo "Proxy with the wrong role found, replacing it."
-            rm $X509_USER_PROXY
-            do_getcert
-        fi
-        voms-proxy-init -rfc -noregen -voms=dune:/dune/Role=$ROLE -valid 120:00 
-    fi
-    
-    
-}
-
-
-###################################################################################
-# Special check mode
-###################################################################################
-
-check () {
-        
-    # Check the proxy location
-    default_proxy=/tmp/x509up_u$(id -u)
-    if [[ ! -z $X509_USER_PROXY ]]; then
-        if [[ $X509_USER_PROXY != $default_proxy ]]; then
-            echo "##########"
-            echo "WARNING:"
-            echo "Warning: The X509_USER_PROXY environment variable is set to a non-standard location: $X509_USER_PROXY."
-            echo "If authentication is not working, try reverting to the default value:"
-            echo "export X509_USER_PROXY=$default_proxy"
-            echo "##########"
-            echo ""
-        fi
-    fi
-
-    # Check Kerberos Ticket
-    if [[ ! -z $KERBEROS ]]; then
-        if ! klist -5 -s && ! klist -s; then
-            echo "No valid kerberos ticket."
-            exit 1
-        fi
-    fi
-    
-    # Check the VOMS proxy
-    if [ -z "`voms-proxy-info -all|grep "^attribute.*$ROLE"`" ]; then
-        if [ -z "`voms-proxy-info -all|grep "^attribute"`" ]; then
-            echo "No valid VOMS proxy found"
-            exit 1
-        else
-            echo "VOMS proxy found with the wrong role."
-            exit 1
-        fi
-    fi
 
 }
-
-
 
 
 ###################################################################################
@@ -242,11 +225,8 @@ process_args $*
 # Run the script
 ###################################################################################
 
-if [[ ! -z $CHECK ]]; then
-    check
-elif [[ -z $QUIET ]]; then
+if [[ -z $QUIET ]]; then
     main
 else
     main > /dev/null
 fi
-
