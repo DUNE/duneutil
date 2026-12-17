@@ -324,7 +324,9 @@ echo "srproxy    ${srproxy_underscore_version}   srproxy-${srproxy_dot_version}-
 
 # Extract larsoft version from product_deps.
 
-larsoft_version=`grep larsoft $MRB_SOURCE/dunecore/ups/product_deps | grep -v qualifier | awk '{print $2}'`
+# Failed when dunecore product_deps has other lines containing "larsoft" (e.g. /cvmfs/larsoft... paths):
+#larsoft_version=`grep larsoft $MRB_SOURCE/dunecore/ups/product_deps | grep -v qualifier | awk '{print $2}'`
+larsoft_version=`awk '$1=="larsoft" {print $2; exit}' $MRB_SOURCE/dunecore/ups/product_deps`
 larsoft_dot_version=`echo ${larsoft_version} |  sed -e 's/_/./g' | sed -e 's/^v//'`
 
 # Construct name of larsoft manifest.
